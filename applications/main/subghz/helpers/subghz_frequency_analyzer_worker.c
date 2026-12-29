@@ -8,17 +8,8 @@
 
 #define SUBGHZ_FREQUENCY_ANALYZER_THRESHOLD -97.0f
 
-static const uint8_t subghz_preset_ook_58khz[][2] = {
-    {CC1101_MDMCFG4, 0b11110111}, // Rx BW filter is 58.035714kHz
-    /* End  */
-    {0, 0},
-};
-
-static const uint8_t subghz_preset_ook_650khz[][2] = {
-    {CC1101_MDMCFG4, 0b00010111}, // Rx BW filter is 650.000kHz
-    /* End  */
-    {0, 0},
-};
+#define ANALYZER_BW_650_KHZ 0b00010111
+#define ANALYZER_BW_58_KHZ  0b11110111
 
 struct SubGhzFrequencyAnalyzerWorker {
     FuriThread* thread;
@@ -27,6 +18,8 @@ struct SubGhzFrequencyAnalyzerWorker {
     uint8_t sample_hold_counter;
     FrequencyRSSI frequency_rssi_buf;
     SubGhzSetting* setting;
+    const SubGhzDevice* device;
+    bool external;
 
     float filVal;
     float trigger_level;
@@ -35,14 +28,38 @@ struct SubGhzFrequencyAnalyzerWorker {
     void* context;
 };
 
-static void subghz_frequency_analyzer_worker_load_registers(const uint8_t data[][2]) {
-    furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
-    size_t i = 0;
-    while(data[i][0]) {
-        cc1101_write_reg(&furi_hal_spi_bus_handle_subghz, data[i][0], data[i][1]);
-        i++;
+static void subghz_frequency_analyzer_configure(
+    SubGhzFrequencyAnalyzerWorker* instance,
+    uint8_t bandwidth) {
+    subghz_devices_idle(instance->device);
+    // Custom presets end with a register terminator and an eight-byte PA table.
+    uint8_t preset[] = {
+        CC1101_IOCFG0, CC1101IocfgHW,
+        CC1101_MDMCFG3, 0x7F,
+        CC1101_AGCCTRL2, 0x07,
+        CC1101_AGCCTRL1, 0x08,
+        CC1101_AGCCTRL0, 0x30,
+        CC1101_MDMCFG4, bandwidth,
+        0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    subghz_devices_load_preset(instance->device, FuriHalSubGhzPresetCustom, preset);
+    if(!instance->external) {
+        furi_hal_subghz_set_path(FuriHalSubGhzPathIsolate);
     }
-    furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
+}
+
+static uint32_t subghz_frequency_analyzer_tune(
+    SubGhzFrequencyAnalyzerWorker* instance,
+    uint32_t frequency) {
+    subghz_devices_idle(instance->device);
+    // The internal device's normal tuning routine would reconnect the antenna.
+    uint32_t actual = instance->external ?
+                          subghz_devices_set_frequency(instance->device, frequency) :
+                          furi_hal_subghz_set_frequency(frequency);
+    subghz_devices_set_rx(instance->device);
+    furi_delay_ms(2);
+    return actual;
 }
 
 // running average with adaptive coefficient
@@ -76,32 +93,6 @@ static int32_t subghz_frequency_analyzer_worker_thread(void* context) {
     float rssi_temp = 0;
     uint32_t frequency_temp = 0;
 
-    //Start CC1101
-    furi_hal_subghz_reset();
-
-    furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
-    cc1101_flush_rx(&furi_hal_spi_bus_handle_subghz);
-    cc1101_flush_tx(&furi_hal_spi_bus_handle_subghz);
-    cc1101_write_reg(&furi_hal_spi_bus_handle_subghz, CC1101_IOCFG0, CC1101IocfgHW);
-    cc1101_write_reg(&furi_hal_spi_bus_handle_subghz, CC1101_MDMCFG3,
-                     0b01111111); // symbol rate
-    cc1101_write_reg(
-        &furi_hal_spi_bus_handle_subghz,
-        CC1101_AGCCTRL2,
-        0b00000111); // 00 - DVGA all; 000 - MAX LNA+LNA2; 111 - MAGN_TARGET 42 dB
-    cc1101_write_reg(
-        &furi_hal_spi_bus_handle_subghz,
-        CC1101_AGCCTRL1,
-        0b00001000); // 0; 0 - LNA 2 gain is decreased to minimum before decreasing LNA gain; 00 - Relative carrier sense threshold disabled; 1000 - Absolute carrier sense threshold disabled
-    cc1101_write_reg(
-        &furi_hal_spi_bus_handle_subghz,
-        CC1101_AGCCTRL0,
-        0b00110000); // 00 - No hysteresis, medium asymmetric dead zone, medium gain ; 11 - 64 samples agc; 00 - Normal AGC, 00 - 4dB boundary
-
-    furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
-
-    furi_hal_subghz_set_path(FuriHalSubGhzPathIsolate);
-
     while(instance->worker_running) {
         furi_delay_ms(10);
 
@@ -111,33 +102,17 @@ static int32_t subghz_frequency_analyzer_worker_thread(void* context) {
 
         frequency_rssi.rssi_coarse = -127.0f;
         frequency_rssi.rssi_fine = -127.0f;
-        furi_hal_subghz_idle();
-        subghz_frequency_analyzer_worker_load_registers(subghz_preset_ook_650khz);
+        subghz_frequency_analyzer_configure(instance, ANALYZER_BW_650_KHZ);
 
         // First stage: coarse scan
         for(size_t i = 0; i < subghz_setting_get_frequency_count(instance->setting); i++) {
             uint32_t current_frequency = subghz_setting_get_frequency(instance->setting, i);
-            if(furi_hal_subghz_is_frequency_valid(current_frequency) &&
+            if(subghz_devices_is_frequency_valid(instance->device, current_frequency) &&
                (((current_frequency != 462750000) && (current_frequency != 467750000) &&
                  (current_frequency != 464000000)) &&
                 (current_frequency <= 920000000))) {
-                furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
-                cc1101_switch_to_idle(&furi_hal_spi_bus_handle_subghz);
-                frequency = cc1101_set_frequency(
-                    &furi_hal_spi_bus_handle_subghz,
-                    subghz_setting_get_frequency(instance->setting, i));
-
-                cc1101_calibrate(&furi_hal_spi_bus_handle_subghz);
-
-                furi_check(cc1101_wait_status_state(
-                    &furi_hal_spi_bus_handle_subghz, CC1101StateIDLE, 10000));
-
-                cc1101_switch_to_rx(&furi_hal_spi_bus_handle_subghz);
-                furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
-
-                furi_delay_ms(2);
-
-                rssi = furi_hal_subghz_get_rssi();
+                frequency = subghz_frequency_analyzer_tune(instance, current_frequency);
+                rssi = subghz_devices_get_rssi(instance->device);
 
                 rssi_avg += rssi;
                 rssi_avg_samples++;
@@ -161,28 +136,14 @@ static int32_t subghz_frequency_analyzer_worker_thread(void* context) {
 
         // Second stage: fine scan
         if(frequency_rssi.rssi_coarse > instance->trigger_level) {
-            furi_hal_subghz_idle();
-            subghz_frequency_analyzer_worker_load_registers(subghz_preset_ook_58khz);
+            subghz_frequency_analyzer_configure(instance, ANALYZER_BW_58_KHZ);
             //for example -0.3 ... 433.92 ... +0.3 step 20KHz
             for(uint32_t i = frequency_rssi.frequency_coarse - 300000;
                 i < frequency_rssi.frequency_coarse + 300000;
                 i += 20000) {
-                if(furi_hal_subghz_is_frequency_valid(i)) {
-                    furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
-                    cc1101_switch_to_idle(&furi_hal_spi_bus_handle_subghz);
-                    frequency = cc1101_set_frequency(&furi_hal_spi_bus_handle_subghz, i);
-
-                    cc1101_calibrate(&furi_hal_spi_bus_handle_subghz);
-
-                    furi_check(cc1101_wait_status_state(
-                        &furi_hal_spi_bus_handle_subghz, CC1101StateIDLE, 10000));
-
-                    cc1101_switch_to_rx(&furi_hal_spi_bus_handle_subghz);
-                    furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
-
-                    furi_delay_ms(2);
-
-                    rssi = furi_hal_subghz_get_rssi();
+                if(subghz_devices_is_frequency_valid(instance->device, i)) {
+                    frequency = subghz_frequency_analyzer_tune(instance, i);
+                    rssi = subghz_devices_get_rssi(instance->device);
 
                     FURI_LOG_T(TAG, "#:%lu:%f", frequency, (double)rssi);
 
@@ -259,8 +220,8 @@ static int32_t subghz_frequency_analyzer_worker_thread(void* context) {
     }
 
     //Stop CC1101
-    furi_hal_subghz_idle();
-    furi_hal_subghz_sleep();
+    subghz_devices_idle(instance->device);
+    subghz_devices_sleep(instance->device);
 
     return 0;
 }
@@ -272,6 +233,10 @@ SubGhzFrequencyAnalyzerWorker* subghz_frequency_analyzer_worker_alloc(void* cont
     instance->thread = furi_thread_alloc_ex(
         "SubGhzFAWorker", 2048, subghz_frequency_analyzer_worker_thread, instance);
     SubGhz* subghz = context;
+    instance->device =
+        subghz_devices_get_by_name(subghz_txrx_radio_device_get_name(subghz->txrx));
+    instance->external =
+        subghz_txrx_radio_device_get(subghz->txrx) != SubGhzRadioDeviceTypeInternal;
     instance->setting = subghz_txrx_get_setting(subghz->txrx);
     instance->trigger_level = subghz->last_settings->frequency_analyzer_trigger;
     //instance->trigger_level = SUBGHZ_FREQUENCY_ANALYZER_THRESHOLD;
