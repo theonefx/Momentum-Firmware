@@ -90,6 +90,24 @@ const char* const tx_power_text[TX_POWER_COUNT] = {
     "-30dBm",
 };
 
+enum { AnalyzerAntennaIndex = 1 };
+
+static void subghz_scene_radio_settings_update_antenna(SubGhz* subghz, VariableItem* item) {
+    bool internal = subghz_txrx_radio_device_get(subghz->txrx) == SubGhzRadioDeviceTypeInternal;
+    uint8_t index = internal ? subghz->last_settings->analyzer_antenna : 0;
+    variable_item_set_values_count(item, internal ? ON_OFF_COUNT : 1);
+    variable_item_set_current_value_index(item, index);
+    variable_item_set_current_value_text(item, internal ? on_off_text[index] : "EXT");
+}
+
+static void subghz_scene_radio_settings_set_antenna(VariableItem* item) {
+    SubGhz* subghz = variable_item_get_context(item);
+    uint8_t index = variable_item_get_current_value_index(item);
+    variable_item_set_current_value_text(item, on_off_text[index]);
+    subghz->last_settings->analyzer_antenna = index == 1;
+    subghz_last_settings_save(subghz->last_settings);
+}
+
 static void subghz_scene_radio_settings_set_device(VariableItem* item) {
     SubGhz* subghz = variable_item_get_context(item);
     uint8_t index = variable_item_get_current_value_index(item);
@@ -102,6 +120,8 @@ static void subghz_scene_radio_settings_set_device(VariableItem* item) {
     }
     variable_item_set_current_value_text(item, radio_device_text[index]);
     subghz_txrx_radio_device_set(subghz->txrx, radio_device_value[index]);
+    subghz_scene_radio_settings_update_antenna(
+        subghz, variable_item_list_get(subghz->variable_item_list, AnalyzerAntennaIndex));
 }
 
 static void subghz_scene_radio_settings_set_tx_power(VariableItem* item) {
@@ -202,6 +222,14 @@ void subghz_scene_radio_settings_on_enter(void* context) {
         subghz_txrx_radio_device_get(subghz->txrx), radio_device_value, value_count_device);
     variable_item_set_current_value_index(item, value_index);
     variable_item_set_current_value_text(item, radio_device_text[value_index]);
+
+    item = variable_item_list_add(
+        variable_item_list,
+        "Analyzer Antenna",
+        ON_OFF_COUNT,
+        subghz_scene_radio_settings_set_antenna,
+        subghz);
+    subghz_scene_radio_settings_update_antenna(subghz, item);
 
     //Add TX Power
     item = variable_item_list_add(

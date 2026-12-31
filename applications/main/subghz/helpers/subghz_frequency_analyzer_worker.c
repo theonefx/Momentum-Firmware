@@ -19,7 +19,7 @@ struct SubGhzFrequencyAnalyzerWorker {
     FrequencyRSSI frequency_rssi_buf;
     SubGhzSetting* setting;
     const SubGhzDevice* device;
-    bool external;
+    bool isolate_antenna;
 
     float filVal;
     float trigger_level;
@@ -44,7 +44,7 @@ static void subghz_frequency_analyzer_configure(
         0, 0, 0, 0, 0, 0, 0, 0,
     };
     subghz_devices_load_preset(instance->device, FuriHalSubGhzPresetCustom, preset);
-    if(!instance->external) {
+    if(instance->isolate_antenna) {
         furi_hal_subghz_set_path(FuriHalSubGhzPathIsolate);
     }
 }
@@ -54,9 +54,9 @@ static uint32_t subghz_frequency_analyzer_tune(
     uint32_t frequency) {
     subghz_devices_idle(instance->device);
     // The internal device's normal tuning routine would reconnect the antenna.
-    uint32_t actual = instance->external ?
-                          subghz_devices_set_frequency(instance->device, frequency) :
-                          furi_hal_subghz_set_frequency(frequency);
+    uint32_t actual = instance->isolate_antenna ?
+                          furi_hal_subghz_set_frequency(frequency) :
+                          subghz_devices_set_frequency(instance->device, frequency);
     subghz_devices_set_rx(instance->device);
     furi_delay_ms(2);
     return actual;
@@ -235,8 +235,9 @@ SubGhzFrequencyAnalyzerWorker* subghz_frequency_analyzer_worker_alloc(void* cont
     SubGhz* subghz = context;
     instance->device =
         subghz_devices_get_by_name(subghz_txrx_radio_device_get_name(subghz->txrx));
-    instance->external =
-        subghz_txrx_radio_device_get(subghz->txrx) != SubGhzRadioDeviceTypeInternal;
+    instance->isolate_antenna =
+        subghz_txrx_radio_device_get(subghz->txrx) == SubGhzRadioDeviceTypeInternal &&
+        !subghz->last_settings->analyzer_antenna;
     instance->setting = subghz_txrx_get_setting(subghz->txrx);
     instance->trigger_level = subghz->last_settings->frequency_analyzer_trigger;
     //instance->trigger_level = SUBGHZ_FREQUENCY_ANALYZER_THRESHOLD;
